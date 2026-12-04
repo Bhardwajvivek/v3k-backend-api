@@ -22,10 +22,16 @@ jobs:
     steps:
       - name: Wake + scan the backend
         run: |
-          echo "Pinging /cron/scan ..."
-          curl -fsS --max-time 90 "https://v3k-backend-api.onrender.com/cron/scan" || echo "scan ping failed (backend may be waking)"
+          # 1st ping wakes a cold free-tier server (may not finish the scan in time).
+          echo "Ping 1 (wake) ..."
+          curl -fsS --max-time 120 "https://v3k-backend-api.onrender.com/cron/scan" || echo "wake ping (server was likely asleep)"
+          echo ""
+          # Give it a moment, then ping again against a now-warm server so the scan completes.
+          sleep 20
+          echo "Ping 2 (scan on warm server) ..."
+          curl -fsS --max-time 90 "https://v3k-backend-api.onrender.com/cron/scan" || echo "scan ping failed"
           echo ""
           echo "Health check ..."
-          curl -fsS --max-time 30 "https://v3k-backend-api.onrender.com/health" || echo "health ping failed"
+          curl -fsS --max-time 30 "https://v3k-backend-api.onrender.com/ping-status" || echo "status ping failed"
           echo ""
-          echo "Heartbeat done."
+          echo "Heartbeat done (reactivated 2026-12-04)."
