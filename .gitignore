@@ -1,0 +1,21 @@
+# ─── Secrets / credentials — NEVER commit ───────────────────────────
+.env
+.env.*
+*.local
+firebase-adminsdk.json
+firebase/
+*.key
+*.pem
+*.p8
+
+# ─── Local data / databases ─────────────────────────────────────────
+*.db
+*.sqlite3
+executed_orders.json
+
+# ─── Logs & Python caches ───────────────────────────────────────────
+*.log
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
