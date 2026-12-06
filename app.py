@@ -7508,7 +7508,8 @@ def _pm_stock_leaders():
                 c1 = (h["Close"].iloc[-1] - h["Close"].iloc[-2]) / h["Close"].iloc[-2] * 100
                 c5 = (h["Close"].iloc[-1] - h["Close"].iloc[0]) / h["Close"].iloc[0] * 100
                 rows.append({"sym": s.replace(".NS", ""), "d1": round(c1, 2),
-                             "d5": round(c5, 2), "score": round(0.6 * c1 + 0.4 * c5, 2)})
+                             "d5": round(c5, 2), "score": round(0.6 * c1 + 0.4 * c5, 2),
+                             "price": round(float(h["Close"].iloc[-1]), 2)})
         except Exception:
             pass
     rows.sort(key=lambda x: x["score"], reverse=True)
@@ -7550,6 +7551,71 @@ def _pm_ai_narrative(date_str, snap_text, news_text, context_text):
             try: logging.warning("premarket claude failed: %s", e)
             except Exception: pass
     return None   # caller builds a deterministic template block from the structured data
+
+def _pm_trade_idea(direction, lead_stocks, lag_stocks, sectors, news_text):
+    """Pick ONE intraday/swing idea with entry zone, target (exit) and stop-loss prices.
+    Claude chooses from the momentum shortlist using the full context when keyed; a
+    deterministic top-momentum pick runs otherwise. Research only, never advice."""
+    longs  = [s for s in lead_stocks if s.get("price")]
+    shorts = [s for s in lag_stocks  if s.get("price")]
+    if not (longs or shorts):
+        return None
+    pick = style = action = reason = None
+
+    if _ANTHROPIC_KEY:
+        try:
+            cand = [("%s (LONG candidate; 1d %+.2f%%, 5d %+.2f%%, Rs %.2f)" % (s["sym"], s["d1"], s["d5"], s["price"])) for s in longs[:4]]
+            cand += [("%s (SHORT candidate; 1d %+.2f%%, 5d %+.2f%%, Rs %.2f)" % (s["sym"], s["d1"], s["d5"], s["price"])) for s in shorts[:2]]
+            sec = ", ".join("%s %+.2f%%" % (x["name"], x["d1"]) for x in sectors[:4])
+            prompt = (
+                "You are V3K's intraday/swing desk for Indian equities. Day bias: %s. Sector leaders: %s.\n"
+                "Candidates (choose EXACTLY ONE):\n%s\n\nHEADLINES:\n%s\n\n"
+                "Pick the single best trade for today, weighing momentum, sector leadership, the day bias and the news. "
+                "Reply with ONLY one line of strict JSON (no prose, no markdown):\n"
+                '{"sym":"<one candidate symbol>","style":"Intraday"|"Swing","action":"BUY"|"SELL","reason":"<max 18 words>"}'
+            ) % (direction, sec or "n/a", "\n".join(cand), news_text or "(none)")
+            r = requests.post("https://api.anthropic.com/v1/messages", timeout=22,
+                headers={"x-api-key": _ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                json={"model": _ANTHROPIC_MODEL, "max_tokens": 160, "messages": [{"role": "user", "content": prompt}]})
+            if r.status_code == 200:
+                import re as _re, json as _json
+                txt = "".join(b.get("text", "") for b in (r.json().get("content") or [])).strip()
+                m = _re.search(r"\{.*\}", txt, _re.S)
+                if m:
+                    j = _json.loads(m.group(0))
+                    sym = str(j.get("sym", "")).upper().replace(".NS", "")
+                    allrows = {s["sym"]: s for s in (longs + shorts)}
+                    if sym in allrows:
+                        pick   = allrows[sym]
+                        action = "SELL" if str(j.get("action", "")).upper().startswith("S") else "BUY"
+                        style  = "Swing" if str(j.get("style", "")).lower().startswith("sw") else "Intraday"
+                        reason = str(j.get("reason", "")).strip() or None
+        except Exception as e:
+            try: logging.warning("premarket trade-idea claude failed: %s", e)
+            except Exception: pass
+
+    if not pick:   # deterministic fallback — the extreme momentum name aligned to the day bias
+        if direction == "DOWNSIDE" and shorts:
+            pick = min(shorts, key=lambda s: s["score"]); action = "SELL"   # weakest = best short
+        elif longs:
+            pick = max(longs, key=lambda s: s["score"]); action = "BUY"     # strongest = best long
+        else:
+            pick = min(shorts, key=lambda s: s["score"]); action = "SELL"
+        strong = abs(pick["d5"]) >= 2.5 and ((pick["d1"] >= 0) == (pick["d5"] >= 0))
+        style = "Swing" if strong else "Intraday"
+        reason = "Strongest aligned momentum (1d %+.2f%%, 5d %+.2f%%) with the day bias." % (pick["d1"], pick["d5"])
+
+    px = pick["price"]
+    tgt_pct, sl_pct = (0.035, 0.018) if style == "Swing" else (0.012, 0.006)
+    if action == "BUY":
+        target = round(px * (1 + tgt_pct), 1); stop = round(px * (1 - sl_pct), 1)
+    else:
+        target = round(px * (1 - tgt_pct), 1); stop = round(px * (1 + sl_pct), 1)
+    entry = [round(px * 0.998, 1), round(px * 1.002, 1)]
+    rr = round(abs(target - px) / max(abs(px - stop), 0.01), 1)
+    return {"sym": pick["sym"], "style": style, "action": action, "price": px,
+            "entry": entry, "target": target, "stop": stop, "rr": rr,
+            "reason": reason, "d1": pick["d1"], "d5": pick["d5"]}
 
 def _pm_build_brief(ist_dt):
     """Assemble the full pre-market Telegram message. Returns (text, data)."""
@@ -7601,6 +7667,7 @@ def _pm_build_brief(ist_dt):
     context_text = "\n".join(ctx)
     news_text = "\n".join("- " + h for h in headlines[:8])
     ai_block = _pm_ai_narrative(date_str, "", news_text, context_text)
+    idea = _pm_trade_idea(direction, lead_stocks, lag_stocks, sectors, news_text)
 
     # ── Assemble the Telegram message ─────────────────────────────────────────
     L = []
@@ -7633,6 +7700,15 @@ def _pm_build_brief(ist_dt):
         L.append("  🟢 %s  1d %+.2f%% · 5d %+.2f%%" % (s["sym"], s["d1"], s["d5"]))
     if lag_stocks:
         L.append("  🔻 Weakest: " + ", ".join("%s (%+.2f%%)" % (s["sym"], s["d1"]) for s in lag_stocks))
+    if idea:
+        rupee = lambda x: "₹" + "{:,.1f}".format(x)
+        L.append("")
+        L.append("🎯 TRADE IDEA OF THE DAY  (%s · %s)" % (idea["style"], idea["action"]))
+        L.append("  %s  @ %s" % (idea["sym"], rupee(idea["price"])))
+        L.append("  Entry %s–%s" % (rupee(idea["entry"][0]), "{:,.1f}".format(idea["entry"][1])))
+        L.append("  🎯 Exit/Target %s   🛡️ Stop-Loss %s   (R:R %.1f)" % (rupee(idea["target"]), rupee(idea["stop"]), idea["rr"]))
+        if idea.get("reason"):
+            L.append("  " + idea["reason"])
     L.append("")
     L.append("🛢️ COMMODITIES / FX")
     for n in ("Crude (WTI)", "Gold", "USD/INR", "Dollar Index"):
@@ -7655,7 +7731,7 @@ def _pm_build_brief(ist_dt):
     return text, {"direction": direction, "overall_score": overall, "confidence": conf,
                   "global_avg": gavg, "sector_avg": sec_avg, "sector_breadth": [sec_up, len(sectors)],
                   "lead_sectors": lead_sectors, "lag_sector": lag_sector,
-                  "lead_stocks": lead_stocks, "lag_stocks": lag_stocks,
+                  "lead_stocks": lead_stocks, "lag_stocks": lag_stocks, "idea": idea,
                   "snapshot": snap, "headlines": headlines[:8], "ai": ai_block}
 
 def _pm_persist(today, text, data, ist):
