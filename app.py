@@ -7670,7 +7670,24 @@ def _pm_persist(today, text, data, ist):
 
 @app.route("/premarket/latest", methods=["GET"])
 def premarket_latest():
-    """Latest stored pre-market brief for the in-app Home card. Never triggers a build/send."""
+    """Latest stored pre-market brief for the in-app Home card. Never triggers a build/send.
+    ?diag=1 reports config health (no secrets) + an optional live 1-token Claude ping."""
+    if request.args.get("diag") == "1":
+        out = {"anthropic_configured": bool(_ANTHROPIC_KEY), "model": _ANTHROPIC_MODEL,
+               "telegram_configured": bool(TG_TOKEN), "tg_chat_set": bool(TG_CHAT)}
+        if _ANTHROPIC_KEY and request.args.get("ping") == "1":
+            try:
+                r = requests.post("https://api.anthropic.com/v1/messages", timeout=20,
+                    headers={"x-api-key": _ANTHROPIC_KEY, "anthropic-version": "2023-06-01",
+                             "content-type": "application/json"},
+                    json={"model": _ANTHROPIC_MODEL, "max_tokens": 8,
+                          "messages": [{"role": "user", "content": "Reply with the word OK."}]})
+                out["claude_ping_status"] = r.status_code
+                out["claude_ping_body"] = r.text[:300]
+            except Exception as e:
+                out["claude_ping_status"] = "exception"
+                out["claude_ping_body"] = str(e)[:300]
+        return jsonify(out), 200
     text = _kv_get("v3k_premkt_last_text", "") or ""
     data = _kv_get("v3k_premkt_last_data", {}) or {}
     return jsonify({"ok": bool(text),
