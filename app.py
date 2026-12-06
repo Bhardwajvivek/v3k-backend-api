@@ -7822,6 +7822,351 @@ def cron_premarket():
     return jsonify({"ok": True, "brief": "started", "date": today,
                     "recipients": 1 + len(_tg_subs())}), 200
 
+# ═══════════════════════════════════════════════════════════════════════════
+#  US MARKET EVENING BRIEF  (sent in the IST evening, BEFORE the US 9:30 AM ET
+#  open). Mirrors the India pre-market brief: overnight futures + prior Wall St
+#  close + global cues → overall UPSIDE/DOWNSIDE call, leading sectors/indices,
+#  momentum-leader stocks, one AI trade idea, and a Claude-written read.
+#  Trigger /cron/usmarket from cron-job.org on weekdays ~18:30 IST (before the
+#  8:00 PM IST winter / 7:00 PM IST summer US open). Once-per-day guard inside.
+# ═══════════════════════════════════════════════════════════════════════════
+_US_SECTORS = {"Technology": "XLK", "Financials": "XLF", "Health Care": "XLV",
+               "Cons Disc": "XLY", "Comm Svcs": "XLC", "Industrials": "XLI",
+               "Cons Staples": "XLP", "Energy": "XLE", "Utilities": "XLU",
+               "Materials": "XLB", "Real Estate": "XLRE"}
+
+_US_MEGACAPS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AVGO", "JPM", "V",
+                "UNH", "XOM", "MA", "JNJ", "HD", "PG", "COST", "ABBV", "WMT", "NFLX",
+                "AMD", "CRM", "BAC", "KO", "LLY", "ORCL", "ADBE", "DIS"]
+
+def _us_sectors():
+    """US SPDR sector-ETF momentum: 1-day + 5-day %, ranked by a blended score (lead → lag)."""
+    out = []
+    for name, sym in _US_SECTORS.items():
+        try:
+            h = _yf_ticker(sym).history(period="7d", interval="1d")
+            if len(h) >= 2:
+                c1 = round((h["Close"].iloc[-1] - h["Close"].iloc[-2]) / h["Close"].iloc[-2] * 100, 2)
+                c5 = round((h["Close"].iloc[-1] - h["Close"].iloc[0]) / h["Close"].iloc[0] * 100, 2)
+                out.append({"name": name, "d1": c1, "d5": c5, "score": round(0.6 * c1 + 0.4 * c5, 2)})
+        except Exception:
+            pass
+    out.sort(key=lambda x: x["score"], reverse=True)
+    return out
+
+def _us_stock_leaders():
+    """Rank US mega-caps by short-term momentum (0.6×1-day + 0.4×5-day). Lead → lag."""
+    rows = []
+    for s in _US_MEGACAPS:
+        try:
+            h = _yf_ticker(s).history(period="7d", interval="1d")
+            if len(h) >= 2:
+                c1 = (h["Close"].iloc[-1] - h["Close"].iloc[-2]) / h["Close"].iloc[-2] * 100
+                c5 = (h["Close"].iloc[-1] - h["Close"].iloc[0]) / h["Close"].iloc[0] * 100
+                rows.append({"sym": s, "d1": round(c1, 2), "d5": round(c5, 2),
+                             "score": round(0.6 * c1 + 0.4 * c5, 2),
+                             "price": round(float(h["Close"].iloc[-1]), 2)})
+        except Exception:
+            pass
+    rows.sort(key=lambda x: x["score"], reverse=True)
+    return rows
+
+def _us_ai_narrative(date_str, news_text, context_text):
+    """Claude-written US pre-open synthesis. All numbers are supplied by us; Claude only writes prose."""
+    if _ANTHROPIC_KEY:
+        try:
+            prompt = (
+                "You are V3K's US-market desk analyst. Today is %s. It is evening in India / pre-open "
+                "in the US. Using ONLY the data below, write a tight pre-open read for traders following "
+                "US equities BEFORE the 9:30 AM ET open.\n\n"
+                "DATA:\n%s\n\n"
+                "RECENT HEADLINES:\n%s\n\n"
+                "Write EXACTLY these sections in plain text (no markdown headers, dash bullets only), "
+                "concise, under 210 words total:\n"
+                "OVERVIEW: 2-3 sentences on overnight futures, global cues and the prior close and what they imply for the open.\n"
+                "OVERALL MOMENTUM: state clearly whether US equities are likely to lean UPSIDE, DOWNSIDE or "
+                "SIDEWAYS today, with an approximate confidence %% and a one-line reason weighing futures, "
+                "sector breadth and the previous close.\n"
+                "INDICES TO LEAD: name the 1-2 indices/sectors most likely to lead the move today and why.\n"
+                "STOCKS IN FOCUS: name 3-4 of the momentum-leader stocks from the data that could lead the "
+                "move; label this clearly as a momentum watchlist, NOT buy/sell advice.\n"
+                "WATCH: two short dash points (levels, scheduled data releases or triggers)."
+            ) % (date_str, context_text, news_text or "(no major headlines)")
+            r = requests.post(
+                "https://api.anthropic.com/v1/messages", timeout=25,
+                headers={"x-api-key": _ANTHROPIC_KEY, "anthropic-version": "2023-06-01",
+                         "content-type": "application/json"},
+                json={"model": _ANTHROPIC_MODEL, "max_tokens": 550,
+                      "messages": [{"role": "user", "content": prompt}]})
+            if r.status_code == 200:
+                txt = "".join(b.get("text", "") for b in (r.json().get("content") or [])).strip()
+                if txt:
+                    return txt
+        except Exception as e:
+            try: logging.warning("usmarket claude failed: %s", e)
+            except Exception: pass
+    return None
+
+def _us_trade_idea(direction, lead_stocks, lag_stocks, sectors, news_text):
+    """One intraday/swing US idea with entry zone, target and stop (USD). Research only, never advice."""
+    longs  = [s for s in lead_stocks if s.get("price")]
+    shorts = [s for s in lag_stocks  if s.get("price")]
+    if not (longs or shorts):
+        return None
+    pick = style = action = reason = None
+
+    if _ANTHROPIC_KEY:
+        try:
+            cand  = [("%s (LONG candidate; 1d %+.2f%%, 5d %+.2f%%, $%.2f)" % (s["sym"], s["d1"], s["d5"], s["price"])) for s in longs[:4]]
+            cand += [("%s (SHORT candidate; 1d %+.2f%%, 5d %+.2f%%, $%.2f)" % (s["sym"], s["d1"], s["d5"], s["price"])) for s in shorts[:2]]
+            sec = ", ".join("%s %+.2f%%" % (x["name"], x["d1"]) for x in sectors[:4])
+            prompt = (
+                "You are V3K's intraday/swing desk for US equities. Day bias: %s. Sector leaders: %s.\n"
+                "Candidates (choose EXACTLY ONE):\n%s\n\nHEADLINES:\n%s\n\n"
+                "Pick the single best trade for today's US session, weighing momentum, sector leadership, the day bias and the news. "
+                "Reply with ONLY one line of strict JSON (no prose, no markdown):\n"
+                '{"sym":"<one candidate symbol>","style":"Intraday"|"Swing","action":"BUY"|"SELL","reason":"<max 18 words>"}'
+            ) % (direction, sec or "n/a", "\n".join(cand), news_text or "(none)")
+            r = requests.post("https://api.anthropic.com/v1/messages", timeout=22,
+                headers={"x-api-key": _ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                json={"model": _ANTHROPIC_MODEL, "max_tokens": 160, "messages": [{"role": "user", "content": prompt}]})
+            if r.status_code == 200:
+                import re as _re, json as _json
+                txt = "".join(b.get("text", "") for b in (r.json().get("content") or [])).strip()
+                m = _re.search(r"\{.*\}", txt, _re.S)
+                if m:
+                    j = _json.loads(m.group(0))
+                    sym = str(j.get("sym", "")).upper()
+                    allrows = {s["sym"]: s for s in (longs + shorts)}
+                    if sym in allrows:
+                        pick   = allrows[sym]
+                        action = "SELL" if str(j.get("action", "")).upper().startswith("S") else "BUY"
+                        style  = "Swing" if str(j.get("style", "")).lower().startswith("sw") else "Intraday"
+                        reason = str(j.get("reason", "")).strip() or None
+        except Exception as e:
+            try: logging.warning("usmarket trade-idea claude failed: %s", e)
+            except Exception: pass
+
+    if not pick:   # deterministic fallback — extreme momentum name aligned to the day bias
+        if direction == "DOWNSIDE" and shorts:
+            pick = min(shorts, key=lambda s: s["score"]); action = "SELL"
+        elif longs:
+            pick = max(longs, key=lambda s: s["score"]); action = "BUY"
+        else:
+            pick = min(shorts, key=lambda s: s["score"]); action = "SELL"
+        strong = abs(pick["d5"]) >= 2.5 and ((pick["d1"] >= 0) == (pick["d5"] >= 0))
+        style = "Swing" if strong else "Intraday"
+        reason = "Strongest aligned momentum (1d %+.2f%%, 5d %+.2f%%) with the day bias." % (pick["d1"], pick["d5"])
+
+    px = pick["price"]
+    tgt_pct, sl_pct = (0.035, 0.018) if style == "Swing" else (0.012, 0.006)
+    if action == "BUY":
+        target = round(px * (1 + tgt_pct), 2); stop = round(px * (1 - sl_pct), 2)
+    else:
+        target = round(px * (1 - tgt_pct), 2); stop = round(px * (1 + sl_pct), 2)
+    entry = [round(px * 0.998, 2), round(px * 1.002, 2)]
+    rr = round(abs(target - px) / max(abs(px - stop), 0.01), 1)
+    return {"sym": pick["sym"], "style": style, "action": action, "price": px,
+            "entry": entry, "target": target, "stop": stop, "rr": rr,
+            "reason": reason, "d1": pick["d1"], "d5": pick["d5"]}
+
+def _us_build_brief(ist_dt):
+    """Assemble the full US-market evening Telegram message. Returns (text, data)."""
+    date_str = ist_dt.strftime("%a, %d %b %Y")
+    futs   = [("S&P 500 (ES)", "ES=F"), ("Nasdaq 100 (NQ)", "NQ=F"), ("Dow (YM)", "YM=F"), ("Russell (RTY)", "RTY=F")]
+    wall   = [("S&P 500", "^GSPC"), ("Dow Jones", "^DJI"), ("Nasdaq", "^IXIC"), ("Russell 2000", "^RUT"), ("VIX", "^VIX")]
+    glob   = [("DAX (Ger)", "^GDAXI"), ("FTSE 100", "^FTSE"), ("Euro Stoxx 50", "^STOXX50E"), ("Nikkei 225", "^N225"), ("Hang Seng", "^HSI")]
+    extra  = [("Crude (WTI)", "CL=F"), ("Gold", "GC=F"), ("Dollar Index", "DX-Y.NYB"), ("US 10Y Yield", "^TNX"), ("Bitcoin", "BTC-USD")]
+    snap = {}
+    for label, sym in futs + wall + glob + extra:
+        q = _pm_quote(sym)
+        if q:
+            snap[label] = q
+    # ── Momentum inputs ──────────────────────────────────────────────────────
+    # Overnight futures = what gaps the US open; sector breadth = prior-day trend.
+    fbasket = [snap[n] for n, _ in futs if n in snap]
+    favg = round(sum(x["change"] for x in fbasket) / len(fbasket), 2) if fbasket else 0.0
+    sectors = _us_sectors()
+    stocks  = _us_stock_leaders()
+    sec_avg = round(sum(s["d1"] for s in sectors) / len(sectors), 2) if sectors else 0.0
+    sec_up  = sum(1 for s in sectors if s["d1"] > 0)
+    overall = round(0.6 * favg + 0.4 * sec_avg, 2)
+    if overall > 0.35:    direction, demoji = "UPSIDE", "🟢"
+    elif overall < -0.35: direction, demoji = "DOWNSIDE", "🔴"
+    else:                 direction, demoji = "SIDEWAYS / MIXED", "🟡"
+    conf = min(90, 45 + int(min(abs(overall), 3.0) * 15))
+    lead_sectors = sectors[:3]
+    lag_sector   = sectors[-1] if sectors else None
+    lead_stocks  = [s for s in stocks if s["score"] > 0][:4] or stocks[:4]
+    lag_stocks   = [s for s in stocks if s["score"] < 0][-2:]
+    hl_us = _pm_news("US stock market OR S&P 500 OR Federal Reserve OR Nasdaq when:1d", "en-US&gl=US&ceid=US:en", 6)
+    hl_gl = _pm_news("global markets OR crude oil OR Treasury yields OR earnings when:1d", "en-US&gl=US&ceid=US:en", 4)
+    headlines = hl_us + hl_gl
+
+    # Structured context for the AI synthesis (keeps all numbers accurate)
+    ctx = []
+    ctx.append("US FUTURES (overnight, %chg vs prior settle): " +
+               "; ".join("%s %+.2f%%" % (n, snap[n]["change"]) for n, _ in futs if n in snap))
+    ctx.append("Overnight futures avg: %+.2f%%" % favg)
+    ctx.append("Prior US close (%chg): " +
+               "; ".join("%s %+.2f%%" % (n, snap[n]["change"]) for n, _ in wall if n in snap))
+    ctx.append("Global cues (%chg): " +
+               "; ".join("%s %+.2f%%" % (n, snap[n]["change"]) for n, _ in glob if n in snap))
+    ctx.append("Sector momentum (1d / 5d): " +
+               "; ".join("%s %+.2f%%/%+.2f%%" % (s["name"], s["d1"], s["d5"]) for s in sectors))
+    ctx.append("Sector breadth: %d of %d sectors positive; sector avg %+.2f%%" % (sec_up, len(sectors), sec_avg))
+    ctx.append("Stock momentum leaders: " +
+               "; ".join("%s(%+.2f%%)" % (s["sym"], s["d1"]) for s in lead_stocks))
+    if lag_stocks:
+        ctx.append("Stock laggards: " + "; ".join("%s(%+.2f%%)" % (s["sym"], s["d1"]) for s in lag_stocks))
+    ctx.append("Computed overall momentum: %s (score %+.2f, ~%d%% confidence)" % (direction, overall, conf))
+    context_text = "\n".join(ctx)
+    news_text = "\n".join("- " + h for h in headlines[:8])
+    ai_block = _us_ai_narrative(date_str, news_text, context_text)
+    idea = _us_trade_idea(direction, lead_stocks, lag_stocks, sectors, news_text)
+
+    # ── Assemble the Telegram message ─────────────────────────────────────────
+    L = []
+    L.append("🌆 V3K US MARKET EVENING BRIEF")
+    L.append(date_str + " · before US open (9:30 AM ET)")
+    L.append("")
+    L.append("%s OVERALL US MOMENTUM: %s" % (demoji, direction))
+    L.append("   bias score %+.2f · ~%d%% confidence" % (overall, conf))
+    L.append("   (futures %+.2f%% · sector breadth %d/%d up)" % (favg, sec_up, len(sectors)))
+    L.append("")
+    L.append("📈 US FUTURES (overnight, pre-open)")
+    for n, _ in futs:
+        v = snap.get(n)
+        if v: L.append("  %s %s  %+.2f%%" % (_pm_arrow(v), n, v["change"]))
+    L.append("")
+    L.append("🏛️ WALL STREET (previous close)")
+    for n, _ in wall:
+        v = snap.get(n)
+        if v: L.append("  %s %s  %s  (%+.2f%%)" % (_pm_arrow(v), n, _pm_fmt(v["price"]), v["change"]))
+    L.append("")
+    L.append("🏦 SECTORS LIKELY TO LEAD")
+    for s in lead_sectors:
+        a = "🟢" if s["d1"] > 0 else ("🔴" if s["d1"] < 0 else "⚪")
+        L.append("  %s %s  1d %+.2f%% · 5d %+.2f%%" % (a, s["name"], s["d1"], s["d5"]))
+    if lag_sector:
+        L.append("  🔻 Lagging: %s (%+.2f%%)" % (lag_sector["name"], lag_sector["d1"]))
+    L.append("")
+    L.append("🚀 STOCKS IN FOCUS (momentum leaders)")
+    for s in lead_stocks:
+        L.append("  🟢 %s  1d %+.2f%% · 5d %+.2f%%" % (s["sym"], s["d1"], s["d5"]))
+    if lag_stocks:
+        L.append("  🔻 Weakest: " + ", ".join("%s (%+.2f%%)" % (s["sym"], s["d1"]) for s in lag_stocks))
+    if idea:
+        usd = lambda x: "$" + "{:,.2f}".format(x)
+        L.append("")
+        L.append("🎯 TRADE IDEA OF THE DAY  (%s · %s)" % (idea["style"], idea["action"]))
+        L.append("  %s  @ %s" % (idea["sym"], usd(idea["price"])))
+        L.append("  Entry %s–%s" % (usd(idea["entry"][0]), "{:,.2f}".format(idea["entry"][1])))
+        L.append("  🎯 Exit/Target %s   🛡️ Stop-Loss %s   (R:R %.1f)" % (usd(idea["target"]), usd(idea["stop"]), idea["rr"]))
+        if idea.get("reason"):
+            L.append("  " + idea["reason"])
+    L.append("")
+    L.append("🌍 GLOBAL CUES")
+    for n, _ in glob:
+        v = snap.get(n)
+        if v: L.append("  %s %s  %+.2f%%" % (_pm_arrow(v), n, v["change"]))
+    L.append("")
+    L.append("🛢️ COMMODITIES / RATES / FX")
+    for n, _ in extra:
+        v = snap.get(n)
+        if v: L.append("  %s %s  %+.2f%%" % (_pm_arrow(v), n, v["change"]))
+    if headlines:
+        L.append("")
+        L.append("📰 TOP HEADLINES")
+        for h in headlines[:3]:
+            L.append("  • " + (h[:110]))
+    if ai_block:
+        L.append("")
+        L.append("🤖 V3K AI READ")
+        L.append(ai_block)
+    L.append("")
+    L.append("⚠️ Momentum & research only — not buy/sell advice. V3K is not SEBI/SEC-registered. Trade at your own risk.")
+    text = "\n".join(L)
+    if len(text) > 4050:         # Telegram hard limit is 4096
+        text = text[:4040] + "…"
+    return text, {"direction": direction, "overall_score": overall, "confidence": conf,
+                  "futures_avg": favg, "sector_avg": sec_avg, "sector_breadth": [sec_up, len(sectors)],
+                  "lead_sectors": lead_sectors, "lag_sector": lag_sector,
+                  "lead_stocks": lead_stocks, "lag_stocks": lag_stocks, "idea": idea,
+                  "snapshot": snap, "headlines": headlines[:8], "ai": ai_block}
+
+def _us_persist(today, text, data, ist):
+    """Store the latest US brief so the app can show it (read-only, no resend)."""
+    try:
+        _kv_set("v3k_usmkt_last_date", today)
+        _kv_set("v3k_usmkt_last_text", text)
+        _kv_set("v3k_usmkt_last_data", data)
+        _kv_set("v3k_usmkt_last_iso", ist.isoformat())
+    except Exception:
+        pass
+
+@app.route("/usmarket/latest", methods=["GET"])
+def usmarket_latest():
+    """Latest stored US evening brief for an in-app card. Never triggers a build/send.
+    ?diag=1 reports config health (no secrets)."""
+    if request.args.get("diag") == "1":
+        return jsonify({"anthropic_configured": bool(_ANTHROPIC_KEY), "model": _ANTHROPIC_MODEL,
+                        "telegram_configured": bool(TG_TOKEN), "tg_chat_set": bool(TG_CHAT)}), 200
+    text = _kv_get("v3k_usmkt_last_text", "") or ""
+    data = _kv_get("v3k_usmkt_last_data", {}) or {}
+    return jsonify({"ok": bool(text),
+                    "date": _kv_get("v3k_usmkt_last_date", "") or "",
+                    "generated_at": _kv_get("v3k_usmkt_last_iso", "") or "",
+                    "text": text, "data": data}), 200
+
+@app.route("/cron/usmarket", methods=["GET", "POST"])
+def cron_usmarket():
+    """Build and broadcast the US-market evening brief to all Telegram subscribers.
+    Query flags:  ?preview=1 → return WITHOUT sending;  ?sync=1 → send AND return
+                  the text (may be slow);  ?force=1 → ignore weekend + once-per-day
+                  guards and send via background thread. For a daily cron-job.org ping."""
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    ist = _dt.now(_tz.utc) + _td(hours=5, minutes=30)
+    today = ist.strftime("%Y-%m-%d")
+    force   = request.args.get("force") == "1"
+    preview = request.args.get("preview") == "1"
+    sync    = request.args.get("sync") == "1"
+
+    if not (force or preview) and ist.weekday() >= 5:
+        return jsonify({"ok": True, "skipped": "weekend", "date": today}), 200
+    if not (force or preview):
+        last = _kv_get("v3k_usmkt_last_date", "")
+        if last == today:
+            return jsonify({"ok": True, "skipped": "already_sent_today", "date": today}), 200
+
+    if preview or sync:
+        try:
+            text, data = _us_build_brief(ist)
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 500
+        if preview:
+            return jsonify({"ok": True, "preview": text, "data": data}), 200
+        _tg_send_all(text)
+        _us_persist(today, text, data, ist)
+        return jsonify({"ok": True, "sent": True, "date": today,
+                        "recipients": 1 + len(_tg_subs()), "preview": text}), 200
+
+    # Claim the day up-front so a second ping within the build window can't double-send.
+    try: _kv_set("v3k_usmkt_last_date", today)
+    except Exception: pass
+
+    def _bg():
+        try:
+            text, data = _us_build_brief(ist)
+            _tg_send_all(text)
+            _us_persist(today, text, data, ist)
+        except Exception as e:
+            try: logging.warning("usmarket bg send failed: %s", e)
+            except Exception: pass
+    threading.Thread(target=_bg, daemon=True).start()
+    return jsonify({"ok": True, "brief": "started", "date": today,
+                    "recipients": 1 + len(_tg_subs())}), 200
+
 @app.route("/alerts/add", methods=["POST"])
 def alerts_add():
     a = request.json or {}
